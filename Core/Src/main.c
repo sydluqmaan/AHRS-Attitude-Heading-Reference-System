@@ -47,7 +47,10 @@
 I2C_HandleTypeDef hi2c2;
 DMA_HandleTypeDef hdma_i2c2_rx;
 
+TIM_HandleTypeDef htim6;
+
 UART_HandleTypeDef huart2;
+DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
 
@@ -55,6 +58,15 @@ BMM150 bmm150;
 
 volatile uint8_t mag_data_ready_flag = 0;
 volatile uint8_t mag_update_go_flag = 0;
+
+char telemetry_buffer[100];
+int telemetry_counter = 0;
+static const int telemetry_prescaler = 10;
+
+volatile uint8_t telemetry_send_flag = 0;
+volatile uint8_t telemetry_busy = 0;
+
+int stat = 0;
 
 /* USER CODE END PV */
 
@@ -64,7 +76,10 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_TIM6_Init(void);
 /* USER CODE BEGIN PFP */
+
+void Telemetry_Send();
 
 /* USER CODE END PFP */
 
@@ -105,6 +120,7 @@ int main(void)
   MX_DMA_Init();
   MX_I2C2_Init();
   MX_USART2_UART_Init();
+  MX_TIM6_Init();
   /* USER CODE BEGIN 2 */
   printf("------------------------\n");
   printf("INITIALIZING SENSORS\n");
@@ -115,7 +131,8 @@ int main(void)
   else{
 	  printf("BMM150 FOUND\n");
   }
-  int stat = 0;
+
+  HAL_TIM_Base_Start_IT(&htim6);
 
   /* USER CODE END 2 */
 
@@ -125,9 +142,18 @@ int main(void)
   {
 	  if (mag_data_ready_flag){
 		  mag_data_ready_flag = 0;
-		  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
-		  stat = !stat;
-		  BMM150_DMA_I2C_READ(&bmm150);
+
+		  BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
+	  }
+
+	  if (mag_update_go_flag){
+		  mag_update_go_flag = 0;
+		  BMM150_Process_Data(&bmm150);
+	  }
+
+	  if (telemetry_send_flag) {
+		  telemetry_send_flag = 0;
+		  Telemetry_Send();
 	  }
 
     /* USER CODE END WHILE */
@@ -200,7 +226,7 @@ static void MX_I2C2_Init(void)
 
   /* USER CODE END I2C2_Init 1 */
   hi2c2.Instance = I2C2;
-  hi2c2.Init.ClockSpeed = 100000;
+  hi2c2.Init.ClockSpeed = 400000;
   hi2c2.Init.DutyCycle = I2C_DUTYCYCLE_2;
   hi2c2.Init.OwnAddress1 = 0;
   hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
@@ -215,6 +241,44 @@ static void MX_I2C2_Init(void)
   /* USER CODE BEGIN I2C2_Init 2 */
 
   /* USER CODE END I2C2_Init 2 */
+
+}
+
+/**
+  * @brief TIM6 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM6_Init(void)
+{
+
+  /* USER CODE BEGIN TIM6_Init 0 */
+
+  /* USER CODE END TIM6_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM6_Init 1 */
+
+  /* USER CODE END TIM6_Init 1 */
+  htim6.Instance = TIM6;
+  htim6.Init.Prescaler = 8399;
+  htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim6.Init.Period = 99;
+  htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim6, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM6_Init 2 */
+
+  /* USER CODE END TIM6_Init 2 */
 
 }
 
@@ -264,6 +328,9 @@ static void MX_DMA_Init(void)
   /* DMA1_Stream2_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream2_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream2_IRQn);
+  /* DMA1_Stream6_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
 
 }
 
@@ -326,6 +393,8 @@ int __io_putchar(int ch) {
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	if (GPIO_Pin == GPIO_PIN_7){
 		mag_data_ready_flag = 1;
+		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
+		stat = !stat;
 	}
 }
 
@@ -337,6 +406,50 @@ void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
     }
 }
 
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
+
+	if (htim->Instance == TIM6){
+		telemetry_counter++;
+		if (telemetry_counter == telemetry_prescaler){
+			telemetry_counter = 0;
+			telemetry_send_flag = 1;
+		}
+	}
+}
+
+void Telemetry_Send(){
+
+	if (telemetry_busy){
+		return; // Drop telemetry packet
+	}
+
+	telemetry_busy = 1;
+
+	float orientation_snapshot[3];
+	__disable_irq();
+	memcpy(orientation_snapshot, bmm150.measurement, sizeof(orientation_snapshot));
+	__enable_irq();
+
+	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%.2f, %.2f, %.2f\r\n",
+			orientation_snapshot[0], orientation_snapshot[1], orientation_snapshot[2]);
+
+	if (transmission_length < 0) transmission_length = 0;
+	else if (transmission_length >= (int)sizeof(telemetry_buffer))
+	    transmission_length = sizeof(telemetry_buffer) - 1;
+
+	HAL_UART_Transmit_DMA(&huart2, (uint8_t *)telemetry_buffer, transmission_length);
+
+}
+
+// Called on UART transfer complete
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
+
+	// Telemetry transfer complete
+	if(huart->Instance == USART2){
+		telemetry_busy = 0;
+	}
+
+}
 /* USER CODE END 4 */
 
 /**
