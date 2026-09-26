@@ -25,6 +25,7 @@
 #include "BMM150.h"
 #include <string.h>
 #include <stdio.h>
+#include <inttypes.h>
 
 /* USER CODE END Includes */
 
@@ -47,6 +48,7 @@
 I2C_HandleTypeDef hi2c2;
 DMA_HandleTypeDef hdma_i2c2_rx;
 
+TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim6;
 
 UART_HandleTypeDef huart2;
@@ -66,6 +68,9 @@ static const int telemetry_prescaler = 10;
 volatile uint8_t telemetry_send_flag = 0;
 volatile uint8_t telemetry_busy = 0;
 
+volatile uint32_t old_time_us = 0;
+volatile uint32_t new_time_us = 0;
+
 int stat = 0;
 
 /* USER CODE END PV */
@@ -77,9 +82,11 @@ static void MX_DMA_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM6_Init(void);
+static void MX_TIM2_Init(void);
 /* USER CODE BEGIN PFP */
 
 void Telemetry_Send();
+void logDataTimestamp();
 
 /* USER CODE END PFP */
 
@@ -121,6 +128,7 @@ int main(void)
   MX_I2C2_Init();
   MX_USART2_UART_Init();
   MX_TIM6_Init();
+  MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
   printf("------------------------\n");
   printf("INITIALIZING SENSORS\n");
@@ -133,6 +141,9 @@ int main(void)
   }
 
   HAL_TIM_Base_Start_IT(&htim6);
+  HAL_TIM_Base_Start(&htim2);
+
+  logDataTimestamp();
 
   /* USER CODE END 2 */
 
@@ -241,6 +252,51 @@ static void MX_I2C2_Init(void)
   /* USER CODE BEGIN I2C2_Init 2 */
 
   /* USER CODE END I2C2_Init 2 */
+
+}
+
+/**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 83;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 4294967295;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
 
 }
 
@@ -390,11 +446,15 @@ int __io_putchar(int ch) {
     return ch;
 }
 
+// External Interrupt Callaback
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
+
+	// Magnetometer Data Ready
 	if (GPIO_Pin == GPIO_PIN_7){
 		mag_data_ready_flag = 1;
 		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
 		stat = !stat;
+		logDataTimestamp();
 	}
 }
 
@@ -430,8 +490,8 @@ void Telemetry_Send(){
 	memcpy(orientation_snapshot, bmm150.measurement, sizeof(orientation_snapshot));
 	__enable_irq();
 
-	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%.2f, %.2f, %.2f\r\n",
-			orientation_snapshot[0], orientation_snapshot[1], orientation_snapshot[2]);
+	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%" PRIu32 ": %.2f, %.2f, %.2f\r\n",
+			new_time_us-old_time_us, orientation_snapshot[0], orientation_snapshot[1], orientation_snapshot[2]);
 
 	if (transmission_length < 0) transmission_length = 0;
 	else if (transmission_length >= (int)sizeof(telemetry_buffer))
@@ -449,6 +509,11 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
 		telemetry_busy = 0;
 	}
 
+}
+
+void logDataTimestamp(){
+	old_time_us = new_time_us;
+	new_time_us = TIM2->CNT;
 }
 /* USER CODE END 4 */
 
