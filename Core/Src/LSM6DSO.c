@@ -114,9 +114,13 @@ HAL_StatusTypeDef LSM6DSO_SPI_DMA_Output_Read(LSM6DSO * sensor){
 
 	sensor->DMA_tx_buffer[0] = OUTX_L_G | SPI_READ_FLAG;
 
-	HAL_GPIO_WritePin(sensor->CS_Port, sensor->CS_Pin, GPIO_PIN_RESET);
+	HAL_GPIO_WritePin(sensor->CS_Port, sensor->CS_Pin, GPIO_PIN_RESET); // CS active low
 
 	status = HAL_SPI_TransmitReceive_DMA(sensor->hspi, sensor->DMA_tx_buffer, (uint8_t *)sensor->DMA_rx_buffer, DMA_COMM_BUFFER_SIZE);
+
+	if (status != HAL_OK){
+		HAL_GPIO_WritePin(sensor->CS_Port, sensor->CS_Pin, GPIO_PIN_SET);
+	}
 
 	return status;
 }

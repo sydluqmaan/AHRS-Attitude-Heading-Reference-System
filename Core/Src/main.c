@@ -46,6 +46,8 @@
 
 /* Private variables ---------------------------------------------------------*/
 SPI_HandleTypeDef hspi2;
+DMA_HandleTypeDef hdma_spi2_rx;
+DMA_HandleTypeDef hdma_spi2_tx;
 
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim6;
@@ -143,8 +145,8 @@ int main(void)
 	  printf("ERROR: LSM6DSO NOT FOUND\n");
   }
 
-//  HAL_TIM_Base_Start_IT(&htim6);
-//  HAL_TIM_Base_Start(&htim2);
+  HAL_TIM_Base_Start_IT(&htim6);
+  HAL_TIM_Base_Start(&htim2);
 
   logDataTimestamp(); // Log initialization timestamp value
 
@@ -154,15 +156,15 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-//	  if (imu_data_ready_flag){
-//		  imu_data_ready_flag = 0;
-//		  LSM6DSO_SPI_DMA_Output_Read(&lsm6dso);
-//	  }
+	  if (imu_data_ready_flag){
+		  imu_data_ready_flag = 0;
+		  LSM6DSO_SPI_DMA_Output_Read(&lsm6dso);
+	  }
 //
-//	  if (imu_update_go_flag){
-//		  imu_update_go_flag = 0;
-//		  LSM6DSO_Process_Raw_Data(&lsm6dso);
-//	  }
+	  if (imu_update_go_flag){
+		  imu_update_go_flag = 0;
+		  LSM6DSO_Process_Raw_Data(&lsm6dso);
+	  }
 
 	  if (mag_data_ready_flag){
 		  mag_data_ready_flag = 0;
@@ -398,6 +400,12 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
+  /* DMA1_Stream3_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream3_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream3_IRQn);
+  /* DMA1_Stream4_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream4_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream4_IRQn);
   /* DMA1_Stream6_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
@@ -476,7 +484,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	// IMU Data Ready
 	if (GPIO_Pin == GPIO_PIN_7){
 		imu_data_ready_flag = 1;
-		if (stat_count == 40){
+		if (stat_count == 100){
 			stat_count = 0;
 			HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
 			stat = !stat;
@@ -495,6 +503,14 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 //    	mag_update_go_flag = 1;
 //    }
 //}
+
+void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi){
+
+	if (hspi->Instance == SPI2){
+		LSM6DSO_CS_Set_Idle(&lsm6dso);
+		imu_update_go_flag = 1;
+	}
+}
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
 
