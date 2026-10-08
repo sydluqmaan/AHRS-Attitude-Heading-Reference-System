@@ -70,6 +70,9 @@ void Error_Handler(void);
 #define IMU_INT_EXTI_IRQn EXTI9_5_IRQn
 #define IMU_CS_Pin GPIO_PIN_8
 #define IMU_CS_GPIO_Port GPIOA
+#define MAG_INT_Pin GPIO_PIN_9
+#define MAG_INT_GPIO_Port GPIOA
+#define MAG_INT_EXTI_IRQn EXTI9_5_IRQn
 #define TMS_Pin GPIO_PIN_13
 #define TMS_GPIO_Port GPIOA
 #define TCK_Pin GPIO_PIN_14
