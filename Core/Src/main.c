@@ -22,7 +22,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
-#include "BMM150.h"
+#include "LSM6DSO.h"
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -45,8 +45,7 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-I2C_HandleTypeDef hi2c2;
-DMA_HandleTypeDef hdma_i2c2_rx;
+SPI_HandleTypeDef hspi2;
 
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim6;
@@ -56,10 +55,13 @@ DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
 
-BMM150 bmm150;
+LSM6DSO lsm6dso;
 
 volatile uint8_t mag_data_ready_flag = 0;
 volatile uint8_t mag_update_go_flag = 0;
+
+volatile uint8_t imu_data_ready_flag = 0;
+volatile uint8_t imu_update_go_flag = 0;
 
 char telemetry_buffer[100];
 int telemetry_counter = 0;
@@ -72,6 +74,7 @@ volatile uint32_t old_time_us = 0;
 volatile uint32_t new_time_us = 0;
 
 int stat = 0;
+int stat_count = 0;
 
 /* USER CODE END PV */
 
@@ -79,10 +82,10 @@ int stat = 0;
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
-static void MX_I2C2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_SPI2_Init(void);
 /* USER CODE BEGIN PFP */
 
 void Telemetry_Send();
@@ -125,25 +128,25 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_DMA_Init();
-  MX_I2C2_Init();
   MX_USART2_UART_Init();
   MX_TIM6_Init();
   MX_TIM2_Init();
+  MX_SPI2_Init();
   /* USER CODE BEGIN 2 */
   printf("------------------------\n");
   printf("INITIALIZING SENSORS\n");
 
-  if (BMM150_init(&bmm150, &hi2c2)){
-	  printf("ERROR: BMM150 NOT FOUND\n");
+  if (LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8)){
+	  printf("LSM6DSO FOUND\n");
   }
   else{
-	  printf("BMM150 FOUND\n");
+	  printf("ERROR: LSM6DSO NOT FOUND\n");
   }
 
-  HAL_TIM_Base_Start_IT(&htim6);
-  HAL_TIM_Base_Start(&htim2);
+//  HAL_TIM_Base_Start_IT(&htim6);
+//  HAL_TIM_Base_Start(&htim2);
 
-  logDataTimestamp();
+  logDataTimestamp(); // Log initialization timestamp value
 
   /* USER CODE END 2 */
 
@@ -151,15 +154,25 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+//	  if (imu_data_ready_flag){
+//		  imu_data_ready_flag = 0;
+//		  LSM6DSO_SPI_DMA_Output_Read(&lsm6dso);
+//	  }
+//
+//	  if (imu_update_go_flag){
+//		  imu_update_go_flag = 0;
+//		  LSM6DSO_Process_Raw_Data(&lsm6dso);
+//	  }
+
 	  if (mag_data_ready_flag){
 		  mag_data_ready_flag = 0;
 
-		  BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
+//		  BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
 	  }
 
 	  if (mag_update_go_flag){
 		  mag_update_go_flag = 0;
-		  BMM150_Process_Data(&bmm150);
+//		  BMM150_Process_Data(&bmm150);
 	  }
 
 	  if (telemetry_send_flag) {
@@ -222,36 +235,40 @@ void SystemClock_Config(void)
 }
 
 /**
-  * @brief I2C2 Initialization Function
+  * @brief SPI2 Initialization Function
   * @param None
   * @retval None
   */
-static void MX_I2C2_Init(void)
+static void MX_SPI2_Init(void)
 {
 
-  /* USER CODE BEGIN I2C2_Init 0 */
+  /* USER CODE BEGIN SPI2_Init 0 */
 
-  /* USER CODE END I2C2_Init 0 */
+  /* USER CODE END SPI2_Init 0 */
 
-  /* USER CODE BEGIN I2C2_Init 1 */
+  /* USER CODE BEGIN SPI2_Init 1 */
 
-  /* USER CODE END I2C2_Init 1 */
-  hi2c2.Instance = I2C2;
-  hi2c2.Init.ClockSpeed = 400000;
-  hi2c2.Init.DutyCycle = I2C_DUTYCYCLE_2;
-  hi2c2.Init.OwnAddress1 = 0;
-  hi2c2.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c2.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c2.Init.OwnAddress2 = 0;
-  hi2c2.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c2.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c2) != HAL_OK)
+  /* USER CODE END SPI2_Init 1 */
+  /* SPI2 parameter configuration*/
+  hspi2.Instance = SPI2;
+  hspi2.Init.Mode = SPI_MODE_MASTER;
+  hspi2.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi2.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi2.Init.CLKPolarity = SPI_POLARITY_HIGH;
+  hspi2.Init.CLKPhase = SPI_PHASE_2EDGE;
+  hspi2.Init.NSS = SPI_NSS_SOFT;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi2.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi2) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN I2C2_Init 2 */
+  /* USER CODE BEGIN SPI2_Init 2 */
 
-  /* USER CODE END I2C2_Init 2 */
+  /* USER CODE END SPI2_Init 2 */
 
 }
 
@@ -381,9 +398,6 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
-  /* DMA1_Stream2_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Stream2_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Stream2_IRQn);
   /* DMA1_Stream6_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
@@ -411,6 +425,9 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(IMU_CS_GPIO_Port, IMU_CS_Pin, GPIO_PIN_SET);
+
   /*Configure GPIO pin : B1_Pin */
   GPIO_InitStruct.Pin = B1_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
@@ -424,11 +441,18 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : PC7 */
-  GPIO_InitStruct.Pin = GPIO_PIN_7;
+  /*Configure GPIO pin : IMU_INT_Pin */
+  GPIO_InitStruct.Pin = IMU_INT_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+  HAL_GPIO_Init(IMU_INT_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : IMU_CS_Pin */
+  GPIO_InitStruct.Pin = IMU_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(IMU_CS_GPIO_Port, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
   HAL_NVIC_SetPriority(EXTI9_5_IRQn, 0, 0);
@@ -449,22 +473,28 @@ int __io_putchar(int ch) {
 // External Interrupt Callaback
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 
-	// Magnetometer Data Ready
+	// IMU Data Ready
 	if (GPIO_Pin == GPIO_PIN_7){
-		mag_data_ready_flag = 1;
-		HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
-		stat = !stat;
+		imu_data_ready_flag = 1;
+		if (stat_count == 40){
+			stat_count = 0;
+			HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
+			stat = !stat;
+		}
+		else{
+			stat_count++;
+		}
 		logDataTimestamp();
 	}
 }
 
-void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
-{
-    if (hi2c->Instance == I2C2)
-    {
-    	mag_update_go_flag = 1;
-    }
-}
+//void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
+//{
+//    if (hi2c->Instance == I2C2)
+//    {
+//    	mag_update_go_flag = 1;
+//    }
+//}
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
 
@@ -487,7 +517,7 @@ void Telemetry_Send(){
 
 	float orientation_snapshot[3];
 	__disable_irq();
-	memcpy(orientation_snapshot, bmm150.measurement, sizeof(orientation_snapshot));
+	memcpy(orientation_snapshot, lsm6dso.acceleration_measurement, sizeof(orientation_snapshot));
 	__enable_irq();
 
 	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%" PRIu32 ": %.2f, %.2f, %.2f\r\n",
