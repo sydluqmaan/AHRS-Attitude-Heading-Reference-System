@@ -2,6 +2,7 @@
 #define BMM150_H
 
 #include "stm32f4xx_hal.h"
+#include <string.h>
 
 #define BMM150_ADDR (0x13 << 1)
 
@@ -22,12 +23,16 @@ typedef struct{
 	int8_t dig_xy2;
 	uint16_t dig_xyz1;
 
+	float soft_correction_matrix[3][3];
+	float bias_correction_vector[3];
+
 	float measurement[3];
 
 } BMM150;
 
-int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c);
-void BMM150_DMA_I2C_READ(BMM150 * sensor);
+int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c, float soft_correction_matrix[][3], float * bias_correction_vector);
+HAL_StatusTypeDef BMM150_DMA_I2C_READ(BMM150 * sensor);
+HAL_StatusTypeDef BMM150_Calibration_Measurement_Readout(BMM150 * sensor, float * data_out);
 void BMM150_Process_Data(BMM150 * sensor);
 
 #endif

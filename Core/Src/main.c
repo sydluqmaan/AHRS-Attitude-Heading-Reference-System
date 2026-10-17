@@ -64,6 +64,9 @@ DMA_HandleTypeDef hdma_usart2_tx;
 LSM6DSO lsm6dso;
 BMM150 bmm150;
 
+int imu_found = 0;
+int magnetometer_found = 0;
+
 volatile uint8_t mag_data_ready_flag = 0;
 volatile uint8_t mag_update_go_flag = 0;
 
@@ -79,6 +82,18 @@ volatile uint8_t telemetry_busy = 0;
 
 volatile uint32_t old_time_us = 0;
 volatile uint32_t new_time_us = 0;
+
+// Precomputed Calibration Values | Must set manually
+float gyro_offsets[3] = {0,0,0};
+float accelerometer_offsets[3] = {0,0,0};
+float accelerometer_scaling_factor[3] = {1,1,1};
+
+float bias_correction_vector[3] = {0,0,0};
+float soft_correction_matrix[3][3] = {
+	{1,0,0},
+	{0,1,0},
+	{0,0,1}
+};
 
 int stat = 0;
 int stat_count = 0;
@@ -98,7 +113,9 @@ static void MX_I2C2_Init(void);
 
 void Telemetry_Send();
 void logDataTimestamp();
-
+void oneTimeCalibration();
+void I2C_Recover(I2C_HandleTypeDef * hi2c, GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin);
+void I2C_Bus_Clear(GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -130,7 +147,7 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-
+  I2C_Bus_Clear(GPIOB, GPIO_PIN_10, GPIOC, GPIO_PIN_12); // Clear stuck I2C Bus
   /* USER CODE END SysInit */
 
   /* Initialize all configured peripherals */
@@ -142,17 +159,20 @@ int main(void)
   MX_SPI2_Init();
   MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
+
   printf("------------------------\n");
   printf("INITIALIZING SENSORS\n");
 
-  if (LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8)){
+  imu_found = LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8, gyro_offsets, accelerometer_offsets, accelerometer_scaling_factor); // ATTENTION: Look into interrupt masking and settling time
+  if (imu_found){
 	  printf("LSM6DSO FOUND\n");
   }
   else{
 	  printf("ERROR: LSM6DSO NOT FOUND\n");
   }
 
-  if (BMM150_init(&bmm150, &hi2c2)){
+  magnetometer_found = BMM150_init(&bmm150, &hi2c2, soft_correction_matrix, bias_correction_vector);
+  if (magnetometer_found){
 	  printf("BMM150 FOUND\n");
   }
   else{
@@ -161,6 +181,19 @@ int main(void)
 
   printf("COMPLETED SENSOR INITIALIZATION\n");
   printf("------------------------\n");
+
+  if(!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){
+	  oneTimeCalibration();
+	  return 0;
+  }
+
+  printf("STARTING GYROSCOPE CALIBRATION | DO NOT MOVE\n");
+  if(LSM6DSO_Measure_Gyroscope_Bias(&lsm6dso, 500, lsm6dso.gyro_bias)){
+	  printf("GYROSCOPE CALIBRATION FAILED\n");
+  }
+  else{
+	  printf("COMPLETED GYROSCOPE CALIBRATION\n");
+  }
 
   HAL_TIM_Base_Start_IT(&htim6);
   HAL_TIM_Base_Start(&htim2);
@@ -173,11 +206,12 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+	  // Consider double buffering for cases where ODR lags and new data arrives while previous is being processed.
 	  if (imu_data_ready_flag){
 		  imu_data_ready_flag = 0;
 		  LSM6DSO_SPI_DMA_Output_Read(&lsm6dso);
 	  }
-//
+
 	  if (imu_update_go_flag){
 		  imu_update_go_flag = 0;
 		  LSM6DSO_Process_Raw_Data(&lsm6dso);
@@ -185,7 +219,10 @@ int main(void)
 
 	  if (mag_data_ready_flag){
 		  mag_data_ready_flag = 0;
-		  BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
+		  HAL_StatusTypeDef status = BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
+		  if(status != HAL_OK && status != HAL_BUSY){ // On read error
+			  mag_data_ready_flag = 1;
+		  }
 	  }
 
 	  if (mag_update_go_flag){
@@ -309,7 +346,7 @@ static void MX_SPI2_Init(void)
   hspi2.Init.CLKPolarity = SPI_POLARITY_HIGH;
   hspi2.Init.CLKPhase = SPI_PHASE_2EDGE;
   hspi2.Init.NSS = SPI_NSS_SOFT;
-  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi2.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;
   hspi2.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi2.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi2.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
@@ -555,7 +592,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 //		else{
 //			stat_count++;
 //		}
-//		logDataTimestamp();
+		logDataTimestamp();
 	}
 }
 
@@ -606,7 +643,9 @@ void Telemetry_Send(){
 	else if (transmission_length >= (int)sizeof(telemetry_buffer))
 	    transmission_length = sizeof(telemetry_buffer) - 1;
 
-	HAL_UART_Transmit_DMA(&huart2, (uint8_t *)telemetry_buffer, transmission_length);
+	if(HAL_UART_Transmit_DMA(&huart2, (uint8_t *)telemetry_buffer, transmission_length) != HAL_OK){
+		telemetry_busy = 0;
+	}
 
 }
 
@@ -624,6 +663,156 @@ void logDataTimestamp(){
 	old_time_us = new_time_us;
 	new_time_us = TIM2->CNT;
 }
+
+void button_gating_debounced(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin, int active_high){
+	while(!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){};		// Wait for release
+	HAL_Delay(300); 									// Debounce
+	while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){}; 		// Wait for press
+	HAL_Delay(300); 									// Debounce
+	while(!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){}; 	// Wait for release
+	HAL_Delay(300); 									// Debounce
+}
+
+void oneTimeCalibration(){
+
+  	printf("STARTING ONE TIME CALIBRATION\n");
+  	imu_found = 0; // TEMP BYPASS
+	if (imu_found){
+		float accelerometer_bias[3];
+		float measured_acceleration[6];
+		float accelerometer_scaling[3];
+		int measurement_success = 1;
+
+	  	// Accelerometer Bias and Scaling
+	  	printf("ORIENT DEVICE IN FOLLOWING ORDER FOR ACCELEROMETER CALIBRATION MEASUREMENTS: +X, -X, +Y, -Y, +Z, -Z\n");
+	  	for (int x = 0; x < 6; x++){
+	  		printf("AWAITING INPUT TO PROCEED\n");
+	  		button_gating_debounced(GPIOC, GPIO_PIN_13, 0);
+	  		HAL_Delay(1000); // Wait for hand to clear device
+	  		if (LSM6DSO_Calculate_Accelerometer_Bias(&lsm6dso, 500, x, &measured_acceleration[x])){
+	  			measurement_success = 0;
+	  			break;
+	  		}
+		}
+
+	  	if(measurement_success){
+
+			accelerometer_bias[0] = (measured_acceleration[0] + measured_acceleration[1])/2.0f;
+			accelerometer_bias[1] = (measured_acceleration[2] + measured_acceleration[3])/2.0f;
+			accelerometer_bias[2] = (measured_acceleration[4] + measured_acceleration[5])/2.0f;
+
+			accelerometer_scaling[0] = measured_acceleration[0] - accelerometer_bias[0];
+			accelerometer_scaling[1] = measured_acceleration[1] - accelerometer_bias[1];
+			accelerometer_scaling[2] = measured_acceleration[2] - accelerometer_bias[2];
+
+			printf("COMPLETED ACCELEROMETER CALIBRATION MEASUREMENTS\n");
+			printf("ACCELEROMETER BIAS:\n");
+			printf("X: %f, Y: %f, Z:%f\n", accelerometer_bias[0], accelerometer_bias[1], accelerometer_bias[2]);
+			printf("ACCELEROMETER SCALING FACTOR:\n");
+			printf("X: %f, Y: %f, Z:%f\n", accelerometer_scaling[0], accelerometer_scaling[1], accelerometer_scaling[2]);
+		}
+		else{
+			printf("ACCELEROMETER CALIBRATION MEASUREMENT FAILED\n");
+		}
+	}
+
+	if(magnetometer_found){ // For calibration with MotionCal
+		printf("AWAITING INPUT TO START MAGNETOMETER STREAM\n");
+		button_gating_debounced(GPIOC, GPIO_PIN_13, 0);
+		printf("INPUT TO STOP MAGNETOMETER STREAM\n");
+		float magnetometer_reading[3];
+		while (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){
+			if (BMM150_Calibration_Measurement_Readout(&bmm150, magnetometer_reading) == HAL_OK){
+				printf("Raw:0,0,0,0,0,0,%d,%d,%d\r\n", (int)(10.0f * magnetometer_reading[0]), (int)(10.0f * magnetometer_reading[1]), (int)(10.0f * magnetometer_reading[2]));
+			}
+			else{ // I2C bus and sensor reboot
+				printf("READ FAILED | STARTING RECOVERY\n");
+				I2C_Recover(bmm150.hi2c, GPIOB, GPIO_PIN_10, GPIOC, GPIO_PIN_12);
+				if (!BMM150_init(&bmm150, &hi2c2, soft_correction_matrix, bias_correction_vector)){
+					/* Never triggers when only sensor GND is unplugged.
+					 * Current probably completes circuit via i2c lines.
+					 * This results in BMM150 still being able to communicate, atleast initially.
+					 * This can cause non failing i2c transfers, sometimes with garbage data, sometimes without.
+					 */
+					printf("MAGNETOMETER RECOVERY FAILED\n");
+					break;
+				}
+
+			}
+			HAL_Delay(50);
+		}
+	}
+
+	printf("ONE TIME CALIBRATION COMPLETE\n");
+}
+
+void I2C_Recover(I2C_HandleTypeDef * hi2c, GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin){
+
+	HAL_NVIC_DisableIRQ(EXTI9_5_IRQn);
+
+	HAL_I2C_DeInit(hi2c);
+	__HAL_RCC_I2C2_FORCE_RESET();    // clears the F4's stuck BUSY flag
+	__HAL_RCC_I2C2_RELEASE_RESET();
+	I2C_Bus_Clear(scl_port, scl_pin, sda_port, sda_pin);
+	HAL_I2C_Init(hi2c);
+
+	HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
+}
+
+void I2C_Bus_Clear(GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin){
+
+	GPIO_InitTypeDef scl = {0};
+	GPIO_InitTypeDef sda = {0};
+
+	if (scl_port == GPIOA || sda_port == GPIOA){
+		__HAL_RCC_GPIOA_CLK_ENABLE();
+	}
+	if (scl_port == GPIOB || sda_port == GPIOB){
+		__HAL_RCC_GPIOB_CLK_ENABLE();
+	}
+	if (scl_port == GPIOC || sda_port == GPIOC){
+		__HAL_RCC_GPIOC_CLK_ENABLE();
+	}
+	if(scl_port == GPIOD || sda_port == GPIOD){
+		__HAL_RCC_GPIOD_CLK_ENABLE();
+	}
+
+	scl.Pin = scl_pin;
+	sda.Pin = sda_pin;
+
+	scl.Mode = GPIO_MODE_OUTPUT_OD;
+	sda.Mode = GPIO_MODE_OUTPUT_OD;
+
+	scl.Pull = GPIO_PULLUP;
+	sda.Pull = GPIO_PULLUP;
+
+	scl.Speed = GPIO_SPEED_FREQ_LOW;
+	sda.Speed = GPIO_SPEED_FREQ_LOW;
+
+	HAL_GPIO_Init(scl_port, &scl);
+	HAL_GPIO_Init(sda_port, &sda);
+
+	HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_SET);
+	HAL_GPIO_WritePin(sda_port, sda_pin, GPIO_PIN_SET);
+	HAL_Delay(1);
+
+	for (int i = 0; i < 9 && HAL_GPIO_ReadPin(sda_port, sda_pin) == GPIO_PIN_RESET; i++) {
+		HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_RESET);
+		HAL_Delay(1);
+		HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_SET);
+		HAL_Delay(1);
+	}
+
+	HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_RESET);
+	HAL_Delay(1);
+	HAL_GPIO_WritePin(sda_port, sda_pin, GPIO_PIN_RESET);
+	HAL_Delay(1);
+	HAL_GPIO_WritePin(scl_port, scl_pin, GPIO_PIN_SET);
+	HAL_Delay(1);
+	HAL_GPIO_WritePin(sda_port, sda_pin, GPIO_PIN_SET);
+	HAL_Delay(1);
+}
+
 /* USER CODE END 4 */
 
 /**

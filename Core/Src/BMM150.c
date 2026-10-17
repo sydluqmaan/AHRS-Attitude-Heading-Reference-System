@@ -32,9 +32,15 @@ static void read_trim_registers(BMM150 * sensor){
 
 }
 
-int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c){
+int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c, float soft_correction_matrix[][3], float * bias_correction_vector){
 
 	sensor->hi2c = hi2c;
+
+	memcpy(sensor->soft_correction_matrix[0], soft_correction_matrix[0], 3 * sizeof(float));
+	memcpy(sensor->soft_correction_matrix[1], soft_correction_matrix[1], 3 * sizeof(float));
+	memcpy(sensor->soft_correction_matrix[2], soft_correction_matrix[2], 3 * sizeof(float));
+
+	memcpy(sensor->bias_correction_vector, bias_correction_vector, 3 * sizeof(float));
 
 	/*
 	Normal Mode ODR options:
@@ -48,12 +54,14 @@ int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c){
 	111	| 30 Hz
 	*/
 
-	//  Enter sleep from suspend via soft reset
-//	uint8_t data = 0x82;
-//	HAL_I2C_Mem_Write(sensor->hi2c, BMM150_ADDR, 0x4B, 1, &data, 1, 100);
+	// Compensation methods apply scaling (16 LSB/μT)
+
+	// Enter sleep from suspend via soft reset
+	uint8_t data = 0x82;
+	HAL_I2C_Mem_Write(sensor->hi2c, BMM150_ADDR, 0x4B, 1, &data, 1, 100);
 
 	// Enter suspend mode to reset registers
-	uint8_t data = 0x00;
+	data = 0x00;
 	HAL_I2C_Mem_Write(sensor->hi2c, BMM150_ADDR, 0x4B, 1, &data, 1, 100);
 
 	HAL_Delay(5);
@@ -65,7 +73,7 @@ int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c){
 	HAL_Delay(5);
 
 	// Read chip ID
-	uint8_t chip_ID;
+	uint8_t chip_ID = 0;
 	HAL_I2C_Mem_Read(sensor->hi2c, BMM150_ADDR, 0x40, 1, &chip_ID, 1, 100);
 
 	if (chip_ID != 0x32){
@@ -98,9 +106,9 @@ int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c){
 	return 1;
 }
 
-void BMM150_DMA_I2C_READ(BMM150 * sensor){
+HAL_StatusTypeDef BMM150_DMA_I2C_READ(BMM150 * sensor){
 
-	HAL_I2C_Mem_Read_DMA(sensor->hi2c, BMM150_ADDR, 0x42, I2C_MEMADD_SIZE_8BIT, sensor->raw_buffer, 8);
+	return HAL_I2C_Mem_Read_DMA(sensor->hi2c, BMM150_ADDR, 0x42, I2C_MEMADD_SIZE_8BIT, sensor->raw_buffer, 8);
 
 }
 
@@ -193,6 +201,30 @@ static float compensate_z(int16_t mag_data_z, uint16_t data_rhall, BMM150 * sens
     return retval;
 }
 
+HAL_StatusTypeDef BMM150_Calibration_Measurement_Readout(BMM150 * sensor, float * data_out){
+
+	HAL_StatusTypeDef status;
+	uint8_t rx_buffer[8];
+
+	status = HAL_I2C_Mem_Read(sensor->hi2c, BMM150_ADDR, 0x42, I2C_MEMADD_SIZE_8BIT, rx_buffer, 8, 100);
+
+	if (status == HAL_OK){ // Check for i2c read failure
+		if (!(rx_buffer[6] & 0x01)){ // Check for stale data (Not necessary for I2C recovery)
+			return HAL_BUSY;
+		}
+		int16_t raw_x = ((int16_t)((rx_buffer[1] << 8) | rx_buffer[0])) >> 3;
+		int16_t raw_y = ((int16_t)((rx_buffer[3] << 8) | rx_buffer[2])) >> 3;
+		int16_t raw_z = ((int16_t)((rx_buffer[5] << 8) | rx_buffer[4])) >> 1;
+		uint16_t raw_r = 0x0000 | (rx_buffer[6] >> 2) | (rx_buffer[7] << 6);
+
+		data_out[0] = compensate_x(raw_x, raw_r, sensor);
+		data_out[1] = compensate_y(raw_y, raw_r, sensor);
+		data_out[2] = compensate_z(raw_z, raw_r, sensor);
+	}
+
+	return status;
+}
+
 void BMM150_Process_Data(BMM150 * sensor){
 
 	int16_t raw_x = ((int16_t)((sensor->raw_buffer[1] << 8) | sensor->raw_buffer[0])) >> 3;
@@ -200,8 +232,13 @@ void BMM150_Process_Data(BMM150 * sensor){
 	int16_t raw_z = ((int16_t)((sensor->raw_buffer[5] << 8) | sensor->raw_buffer[4])) >> 1;
 	uint16_t raw_r = 0x0000 | (sensor->raw_buffer[6] >> 2) | (sensor->raw_buffer[7] << 6);
 
-	sensor->measurement[0] = compensate_x(raw_x, raw_r, sensor);
-	sensor->measurement[1] = compensate_y(raw_y, raw_r, sensor);
-	sensor->measurement[2] = compensate_z(raw_z, raw_r, sensor);
+	float bias_corrected_readings[3];
 
+	bias_corrected_readings[0] = compensate_x(raw_x, raw_r, sensor) - sensor->bias_correction_vector[0];
+	bias_corrected_readings[1] = compensate_y(raw_y, raw_r, sensor) - sensor->bias_correction_vector[1];
+	bias_corrected_readings[2] = compensate_z(raw_z, raw_r, sensor) - sensor->bias_correction_vector[2];
+
+	sensor->measurement[0] = (sensor->soft_correction_matrix[0][0] * bias_corrected_readings[0]) + (sensor->soft_correction_matrix[0][1] * bias_corrected_readings[1]) + (sensor->soft_correction_matrix[0][2] * bias_corrected_readings[2]);
+	sensor->measurement[1] = (sensor->soft_correction_matrix[1][0] * bias_corrected_readings[0]) + (sensor->soft_correction_matrix[1][1] * bias_corrected_readings[1]) + (sensor->soft_correction_matrix[1][2] * bias_corrected_readings[2]);
+	sensor->measurement[2] = (sensor->soft_correction_matrix[2][0] * bias_corrected_readings[0]) + (sensor->soft_correction_matrix[2][1] * bias_corrected_readings[1]) + (sensor->soft_correction_matrix[2][2] * bias_corrected_readings[2]);
 }

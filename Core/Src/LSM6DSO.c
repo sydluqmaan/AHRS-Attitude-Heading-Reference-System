@@ -46,10 +46,14 @@ static HAL_StatusTypeDef LSM6DSO_SPI_Blocking_Write(LSM6DSO * sensor, uint8_t re
 	return status;
 }
 
-int LSM6DSO_init(LSM6DSO * sensor, SPI_HandleTypeDef * hspi, GPIO_TypeDef* CS_Port, uint16_t CS_Pin){
+int LSM6DSO_init(LSM6DSO * sensor, SPI_HandleTypeDef * hspi, GPIO_TypeDef* CS_Port, uint16_t CS_Pin, float * gyro_offsets, float * accelerometer_offsets, float * accelerometer_scaling_factor){
 	sensor->hspi = hspi;
 	sensor->CS_Port = CS_Port;
 	sensor->CS_Pin = CS_Pin;
+
+	memcpy(sensor->gyro_bias, gyro_offsets, 3 * sizeof(float));
+	memcpy(sensor->accelerometer_bias, accelerometer_offsets, 3 * sizeof(float));
+	memcpy(sensor->accelerometer_scaling_factor, accelerometer_scaling_factor, 3 * sizeof(float));
 
 	uint8_t chip_ID = 0;
 
@@ -105,6 +109,8 @@ int LSM6DSO_init(LSM6DSO * sensor, SPI_HandleTypeDef * hspi, GPIO_TypeDef* CS_Po
 	tx_buffer = 0b0111 << 4 | 0b11 << 2 | 0b00 ;
 	LSM6DSO_SPI_Blocking_Write(sensor, GYRO_CTL_REG_2, tx_buffer);
 
+	HAL_Delay(100);
+
 	return 1;
 }
 
@@ -118,7 +124,7 @@ HAL_StatusTypeDef LSM6DSO_SPI_DMA_Output_Read(LSM6DSO * sensor){
 
 	status = HAL_SPI_TransmitReceive_DMA(sensor->hspi, sensor->DMA_tx_buffer, (uint8_t *)sensor->DMA_rx_buffer, DMA_COMM_BUFFER_SIZE);
 
-	if (status != HAL_OK){
+	if (status != HAL_BUSY && status != HAL_OK){
 		HAL_GPIO_WritePin(sensor->CS_Port, sensor->CS_Pin, GPIO_PIN_SET);
 	}
 
@@ -150,6 +156,27 @@ HAL_StatusTypeDef LSM6DSO_SPI_Blocking_Read(LSM6DSO * sensor, uint8_t register_a
 	return status;
 }
 
+HAL_StatusTypeDef LSM6DSO_SPI_Blocking_Read_Burst(LSM6DSO * sensor, uint8_t register_address, uint8_t * data_out, int size){
+
+	HAL_StatusTypeDef status;
+	uint8_t tx_buffer[1 + size];
+	uint8_t rx_buffer[1 + size];
+
+	tx_buffer[0] = SPI_READ_FLAG | register_address;
+
+	HAL_GPIO_WritePin(sensor->CS_Port, sensor->CS_Pin, GPIO_PIN_RESET);
+
+	status = HAL_SPI_TransmitReceive(sensor->hspi, tx_buffer, rx_buffer, 1 + size, SPI_TIMEOUT_MS);
+
+	HAL_GPIO_WritePin(sensor->CS_Port, sensor->CS_Pin, GPIO_PIN_SET);
+
+	if (status == HAL_OK){
+		memcpy(data_out, &rx_buffer[1], size);
+	}
+
+	return status;
+}
+
 void LSM6DSO_Process_Raw_Data(LSM6DSO * sensor){
 
 	int16_t gyro[3];
@@ -163,11 +190,91 @@ void LSM6DSO_Process_Raw_Data(LSM6DSO * sensor){
 	accel[1] = (int16_t)(sensor->DMA_rx_buffer[10] << 8 | sensor->DMA_rx_buffer[9]);
 	accel[2] = (int16_t)(sensor->DMA_rx_buffer[12] << 8 | sensor->DMA_rx_buffer[11]);
 
-	sensor->gyroscope_measurement[0] = gyro[0] * GYRO_LSB_INCREMENT * DEG_TO_RAD;
-	sensor->gyroscope_measurement[1] = gyro[1] * GYRO_LSB_INCREMENT * DEG_TO_RAD;
-	sensor->gyroscope_measurement[2] = gyro[2] * GYRO_LSB_INCREMENT * DEG_TO_RAD;
+	sensor->gyroscope_measurement[0] = (gyro[0] * GYRO_LSB_INCREMENT * DEG_TO_RAD) - sensor->gyro_bias[0];
+	sensor->gyroscope_measurement[1] = (gyro[1] * GYRO_LSB_INCREMENT * DEG_TO_RAD) - sensor->gyro_bias[1];
+	sensor->gyroscope_measurement[2] = (gyro[2] * GYRO_LSB_INCREMENT * DEG_TO_RAD) - sensor->gyro_bias[2];
 
-	sensor->acceleration_measurement[0] = accel[0] * ACCEL_LSB_INCREMENT;
-	sensor->acceleration_measurement[1] = accel[1] * ACCEL_LSB_INCREMENT;
-	sensor->acceleration_measurement[2] = accel[2] * ACCEL_LSB_INCREMENT;
+	sensor->acceleration_measurement[0] = ((accel[0] * ACCEL_LSB_INCREMENT) - sensor->accelerometer_bias[0])/sensor->accelerometer_scaling_factor[0];
+	sensor->acceleration_measurement[1] = ((accel[1] * ACCEL_LSB_INCREMENT) - sensor->accelerometer_bias[1])/sensor->accelerometer_scaling_factor[1];
+	sensor->acceleration_measurement[2] = ((accel[2] * ACCEL_LSB_INCREMENT) - sensor->accelerometer_bias[2])/sensor->accelerometer_scaling_factor[2];
+}
+
+int LSM6DSO_Calculate_Accelerometer_Bias(LSM6DSO * sensor, int sample_count, int axis_select, float * bias_return){
+	HAL_StatusTypeDef status;
+
+	uint8_t measurements_buffer[12];
+	float accel_sum = 0;
+
+	int good_samples = 0;
+
+	while (good_samples < sample_count){
+
+		status = LSM6DSO_SPI_Blocking_Read_Burst(sensor, OUTX_L_G, measurements_buffer, 12);
+		if (status == HAL_OK){
+
+			int16_t accel;
+
+			if(axis_select == 0 || axis_select == 1){ // X Axis
+				accel = (int16_t)(measurements_buffer[7] << 8 | measurements_buffer[6]);
+			}
+			else if(axis_select == 2 || axis_select == 3){ // Y Axis
+				accel = (int16_t)(measurements_buffer[9] << 8 | measurements_buffer[8]);
+			}
+			else{ // Z Axis
+				accel = (int16_t)(measurements_buffer[11] << 8 | measurements_buffer[10]);
+			}
+
+			accel_sum += accel * ACCEL_LSB_INCREMENT;
+
+			good_samples++;
+		}
+		else{
+			return 1;
+		}
+
+		HAL_Delay(2);
+	}
+
+	*bias_return = accel_sum / good_samples;
+
+	return 0;
+}
+
+int LSM6DSO_Measure_Gyroscope_Bias(LSM6DSO * sensor, int sample_count, float * bias_return){
+	HAL_StatusTypeDef status;
+
+	uint8_t measurements_buffer[12];
+	float gyro_sum[3] = {0,0,0};
+
+	int good_samples = 0;
+
+	while (good_samples < sample_count){
+
+		status = LSM6DSO_SPI_Blocking_Read_Burst(sensor, OUTX_L_G, measurements_buffer, 12);
+		if (status == HAL_OK){
+
+			int16_t angular_velocity[3];
+
+			angular_velocity[0] = (int16_t)(measurements_buffer[1] << 8 | measurements_buffer[0]);
+			angular_velocity[1] = (int16_t)(measurements_buffer[3] << 8 | measurements_buffer[2]);
+			angular_velocity[2] = (int16_t)(measurements_buffer[5] << 8 | measurements_buffer[4]);
+
+			gyro_sum[0] += angular_velocity[0] * GYRO_LSB_INCREMENT * DEG_TO_RAD;
+			gyro_sum[1] += angular_velocity[1] * GYRO_LSB_INCREMENT * DEG_TO_RAD;
+			gyro_sum[2] += angular_velocity[2] * GYRO_LSB_INCREMENT * DEG_TO_RAD;
+
+			good_samples++;
+		}
+		else{
+			return 1;
+		}
+
+		HAL_Delay(2);
+	}
+
+	bias_return[0] = gyro_sum[0]/sample_count;
+	bias_return[1] = gyro_sum[1]/sample_count;
+	bias_return[2] = gyro_sum[2]/sample_count;
+
+	return 0;
 }
