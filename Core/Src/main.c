@@ -73,7 +73,7 @@ volatile uint8_t mag_update_go_flag = 0;
 volatile uint8_t imu_data_ready_flag = 0;
 volatile uint8_t imu_update_go_flag = 0;
 
-char telemetry_buffer[100];
+char telemetry_buffer[200];
 int telemetry_counter = 0;
 static const int telemetry_prescaler = 10;
 
@@ -83,16 +83,17 @@ volatile uint8_t telemetry_busy = 0;
 volatile uint32_t old_time_us = 0;
 volatile uint32_t new_time_us = 0;
 
-// Precomputed Calibration Values | Must set manually
 float gyro_offsets[3] = {0,0,0};
-float accelerometer_offsets[3] = {0,0,0};
-float accelerometer_scaling_factor[3] = {1,1,1};
 
-float bias_correction_vector[3] = {0,0,0};
+// Precomputed Calibration Values | Must set manually
+float accelerometer_offsets[3] = {0.020748f, -0.003307f, 0.024786f};
+float accelerometer_scaling_factor[3] = {1.005026f, 1.010497f, 0.996722f};
+
+float bias_correction_vector[3] = {7.71, -28.26, 29.60};
 float soft_correction_matrix[3][3] = {
-	{1,0,0},
-	{0,1,0},
-	{0,0,1}
+		{0.990f, -0.002f, 0.007f},
+		{-0.002f, 0.973f, -0.026f},
+		{0.007f, -0.026f, 1.039f}
 };
 
 int stat = 0;
@@ -187,12 +188,15 @@ int main(void)
 	  return 0;
   }
 
-  printf("STARTING GYROSCOPE CALIBRATION | DO NOT MOVE\n");
-  if(LSM6DSO_Measure_Gyroscope_Bias(&lsm6dso, 500, lsm6dso.gyro_bias)){
-	  printf("GYROSCOPE CALIBRATION FAILED\n");
-  }
-  else{
-	  printf("COMPLETED GYROSCOPE CALIBRATION\n");
+  if (imu_found){
+	  printf("STARTING GYROSCOPE CALIBRATION | DO NOT MOVE\n");
+	  HAL_Delay(2000); // Wait for hand to clear device
+	  if(LSM6DSO_Measure_Gyroscope_Bias(&lsm6dso, 500, lsm6dso.gyro_bias)){
+		  printf("GYROSCOPE CALIBRATION FAILED\n");
+	  }
+	  else{
+		  printf("COMPLETED GYROSCOPE CALIBRATION\n");
+	  }
   }
 
   HAL_TIM_Base_Start_IT(&htim6);
@@ -631,13 +635,15 @@ void Telemetry_Send(){
 
 	telemetry_busy = 1;
 
-	float orientation_snapshot[3];
+	float orientation_snapshot[9];
 	__disable_irq();
-	memcpy(orientation_snapshot, bmm150.measurement, sizeof(orientation_snapshot));
+	memcpy(orientation_snapshot, bmm150.measurement, 3 * sizeof(float));
+	memcpy(orientation_snapshot + 3, lsm6dso.gyroscope_measurement, 3 * sizeof(float));
+	memcpy(orientation_snapshot + 6, lsm6dso.acceleration_measurement, 3 * sizeof(float));
 	__enable_irq();
 
-	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%" PRIu32 ": %.2f, %.2f, %.2f\r\n",
-			new_time_us-old_time_us, orientation_snapshot[0], orientation_snapshot[1], orientation_snapshot[2]);
+	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "MAG: %" PRIu32 " | %.2f, %.2f, %.2f\r\nGYR: %.2f, %.2f, %.2f\r\nACC: %.2f, %.2f, %.2f\r\n",
+			new_time_us-old_time_us, orientation_snapshot[0], orientation_snapshot[1], orientation_snapshot[2], orientation_snapshot[3], orientation_snapshot[4], orientation_snapshot[5],orientation_snapshot[6], orientation_snapshot[7], orientation_snapshot[8]);
 
 	if (transmission_length < 0) transmission_length = 0;
 	else if (transmission_length >= (int)sizeof(telemetry_buffer))
@@ -676,7 +682,6 @@ void button_gating_debounced(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin, int active_
 void oneTimeCalibration(){
 
   	printf("STARTING ONE TIME CALIBRATION\n");
-  	imu_found = 0; // TEMP BYPASS
 	if (imu_found){
 		float accelerometer_bias[3];
 		float measured_acceleration[6];
@@ -688,11 +693,13 @@ void oneTimeCalibration(){
 	  	for (int x = 0; x < 6; x++){
 	  		printf("AWAITING INPUT TO PROCEED\n");
 	  		button_gating_debounced(GPIOC, GPIO_PIN_13, 0);
+	  		printf("MEASURING AXIS\n");
 	  		HAL_Delay(1000); // Wait for hand to clear device
 	  		if (LSM6DSO_Calculate_Accelerometer_Bias(&lsm6dso, 500, x, &measured_acceleration[x])){
 	  			measurement_success = 0;
 	  			break;
 	  		}
+	  		printf("COMPLETED AXIS\n");
 		}
 
 	  	if(measurement_success){
@@ -702,10 +709,11 @@ void oneTimeCalibration(){
 			accelerometer_bias[2] = (measured_acceleration[4] + measured_acceleration[5])/2.0f;
 
 			accelerometer_scaling[0] = measured_acceleration[0] - accelerometer_bias[0];
-			accelerometer_scaling[1] = measured_acceleration[1] - accelerometer_bias[1];
-			accelerometer_scaling[2] = measured_acceleration[2] - accelerometer_bias[2];
+			accelerometer_scaling[1] = measured_acceleration[2] - accelerometer_bias[1];
+			accelerometer_scaling[2] = measured_acceleration[4] - accelerometer_bias[2];
 
 			printf("COMPLETED ACCELEROMETER CALIBRATION MEASUREMENTS\n");
+	  		printf("MEASURED ACCELERATIONS:  +X:%f, -X:%f, +Y:%f, -Y:%f, +Z:%f, -Z:%f\n", measured_acceleration[0], measured_acceleration[1], measured_acceleration[2], measured_acceleration[3], measured_acceleration[4], measured_acceleration[5]);
 			printf("ACCELEROMETER BIAS:\n");
 			printf("X: %f, Y: %f, Z:%f\n", accelerometer_bias[0], accelerometer_bias[1], accelerometer_bias[2]);
 			printf("ACCELEROMETER SCALING FACTOR:\n");

@@ -60,6 +60,8 @@ int BMM150_init(BMM150 * sensor, I2C_HandleTypeDef * hi2c, float soft_correction
 	uint8_t data = 0x82;
 	HAL_I2C_Mem_Write(sensor->hi2c, BMM150_ADDR, 0x4B, 1, &data, 1, 100);
 
+	HAL_Delay(5);
+
 	// Enter suspend mode to reset registers
 	data = 0x00;
 	HAL_I2C_Mem_Write(sensor->hi2c, BMM150_ADDR, 0x4B, 1, &data, 1, 100);
