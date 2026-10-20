@@ -24,6 +24,7 @@
 
 #include "LSM6DSO.h"
 #include "BMM150.h"
+#include "mahony_filter.h"
 #include <string.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -64,6 +65,8 @@ DMA_HandleTypeDef hdma_usart2_tx;
 LSM6DSO lsm6dso;
 BMM150 bmm150;
 
+Mahony_Filter mahony_filter;
+
 int imu_found = 0;
 int magnetometer_found = 0;
 
@@ -75,13 +78,16 @@ volatile uint8_t imu_update_go_flag = 0;
 
 char telemetry_buffer[200];
 int telemetry_counter = 0;
-static const int telemetry_prescaler = 10;
+static const int telemetry_prescaler = 5;
 
 volatile uint8_t telemetry_send_flag = 0;
 volatile uint8_t telemetry_busy = 0;
 
-volatile uint32_t old_time_us = 0;
-volatile uint32_t new_time_us = 0;
+volatile uint32_t mag_old_time_us = 0;
+volatile uint32_t mag_new_time_us = 0;
+
+volatile uint32_t imu_old_time_us = 0;
+volatile uint32_t imu_new_time_us = 0;
 
 float gyro_offsets[3] = {0,0,0};
 
@@ -113,7 +119,8 @@ static void MX_I2C2_Init(void);
 /* USER CODE BEGIN PFP */
 
 void Telemetry_Send();
-void logDataTimestamp();
+void magLogDataTimestamp();
+void imuLogDataTimestamp();
 void oneTimeCalibration();
 void I2C_Recover(I2C_HandleTypeDef * hi2c, GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin);
 void I2C_Bus_Clear(GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin);
@@ -202,7 +209,10 @@ int main(void)
   HAL_TIM_Base_Start_IT(&htim6);
   HAL_TIM_Base_Start(&htim2);
 
-  logDataTimestamp(); // Log initialization timestamp value
+  Mahony_Filter_init(&mahony_filter, 0.5, 0.001, 5.0, 0.25, 0.001, 5.0);
+
+  magLogDataTimestamp(); // Log initialization timestamp value
+  imuLogDataTimestamp();
 
   /* USER CODE END 2 */
 
@@ -219,12 +229,13 @@ int main(void)
 	  if (imu_update_go_flag){
 		  imu_update_go_flag = 0;
 		  LSM6DSO_Process_Raw_Data(&lsm6dso);
+		  mahony_update_imu(&mahony_filter, lsm6dso.gyroscope_measurement, lsm6dso.acceleration_measurement, imu_new_time_us-imu_old_time_us);
 	  }
 
 	  if (mag_data_ready_flag){
 		  mag_data_ready_flag = 0;
 		  HAL_StatusTypeDef status = BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
-		  if(status != HAL_OK && status != HAL_BUSY){ // On read error
+		  if(status != HAL_OK && status != HAL_BUSY){ // On read error, reset flag to retry read + drdy clear
 			  mag_data_ready_flag = 1;
 		  }
 	  }
@@ -232,6 +243,8 @@ int main(void)
 	  if (mag_update_go_flag){
 		  mag_update_go_flag = 0;
 		  BMM150_Process_Data(&bmm150);
+		  float mag[3] = {bmm150.measurement[0], -1.0f * bmm150.measurement[1], -1.0f * bmm150.measurement[2]}; // Sensor frame realignment
+		  mahony_update_magnetometer(&mahony_filter, mag, mag_new_time_us-mag_old_time_us);
 	  }
 
 	  if (telemetry_send_flag) {
@@ -584,19 +597,13 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	// IMU Data Ready
 	if (GPIO_Pin == GPIO_PIN_7){
 		imu_data_ready_flag = 1;
+		imuLogDataTimestamp();
 	}
 
+	// MAG Data Ready
 	if (GPIO_Pin == GPIO_PIN_9){
 		mag_data_ready_flag = 1;
-//		if (stat_count == 100){
-//			stat_count = 0;
-//			HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, !stat);
-//			stat = !stat;
-//		}
-//		else{
-//			stat_count++;
-//		}
-		logDataTimestamp();
+		magLogDataTimestamp();
 	}
 }
 
@@ -635,15 +642,20 @@ void Telemetry_Send(){
 
 	telemetry_busy = 1;
 
-	float orientation_snapshot[9];
+	float telemetry_snapshot[13];
 	__disable_irq();
-	memcpy(orientation_snapshot, bmm150.measurement, 3 * sizeof(float));
-	memcpy(orientation_snapshot + 3, lsm6dso.gyroscope_measurement, 3 * sizeof(float));
-	memcpy(orientation_snapshot + 6, lsm6dso.acceleration_measurement, 3 * sizeof(float));
+	memcpy(telemetry_snapshot, bmm150.measurement, 3 * sizeof(float));
+	memcpy(telemetry_snapshot + 3, lsm6dso.gyroscope_measurement, 3 * sizeof(float));
+	memcpy(telemetry_snapshot + 6, lsm6dso.acceleration_measurement, 3 * sizeof(float));
+	memcpy(telemetry_snapshot + 9, mahony_filter.orientation, 4 * sizeof(float));
 	__enable_irq();
 
-	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "MAG: %" PRIu32 " | %.2f, %.2f, %.2f\r\nGYR: %.2f, %.2f, %.2f\r\nACC: %.2f, %.2f, %.2f\r\n",
-			new_time_us-old_time_us, orientation_snapshot[0], orientation_snapshot[1], orientation_snapshot[2], orientation_snapshot[3], orientation_snapshot[4], orientation_snapshot[5],orientation_snapshot[6], orientation_snapshot[7], orientation_snapshot[8]);
+//	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%" PRIu32 ", %" PRIu32 " | %.2f, %.2f, %.2f | %.2f, %.2f, %.2f | %.2f, %.2f, %.2f | %f, %f, %f, %f\r\n",
+//			mag_new_time_us-mag_old_time_us, imu_new_time_us-imu_old_time_us, telemetry_snapshot[0], telemetry_snapshot[1], telemetry_snapshot[2], telemetry_snapshot[3], telemetry_snapshot[4], telemetry_snapshot[5],
+//			telemetry_snapshot[6], telemetry_snapshot[7], telemetry_snapshot[8],
+//			telemetry_snapshot[9], telemetry_snapshot[10], telemetry_snapshot[11], telemetry_snapshot[12]);
+
+	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "Quaternion: %f, %f, %f, %f\r\n", telemetry_snapshot[9], telemetry_snapshot[10], telemetry_snapshot[11], telemetry_snapshot[12]);
 
 	if (transmission_length < 0) transmission_length = 0;
 	else if (transmission_length >= (int)sizeof(telemetry_buffer))
@@ -665,9 +677,14 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
 
 }
 
-void logDataTimestamp(){
-	old_time_us = new_time_us;
-	new_time_us = TIM2->CNT;
+void magLogDataTimestamp(){
+	mag_old_time_us = mag_new_time_us;
+	mag_new_time_us = TIM2->CNT;
+}
+
+void imuLogDataTimestamp(){
+	imu_old_time_us = imu_new_time_us;
+	imu_new_time_us = TIM2->CNT;
 }
 
 void button_gating_debounced(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin, int active_high){
