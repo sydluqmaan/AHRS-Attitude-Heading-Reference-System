@@ -80,6 +80,9 @@ char telemetry_buffer[200];
 int telemetry_counter = 0;
 static const int telemetry_prescaler = 5;
 
+volatile uint32_t mag_read_errors = 0;
+volatile uint32_t imu_read_errors = 0;
+
 volatile uint8_t telemetry_send_flag = 0;
 volatile uint8_t telemetry_busy = 0;
 
@@ -89,12 +92,14 @@ volatile uint32_t mag_new_time_us = 0;
 volatile uint32_t imu_old_time_us = 0;
 volatile uint32_t imu_new_time_us = 0;
 
-float gyro_offsets[3] = {0,0,0};
+volatile float mag_dt_s;
+volatile float imu_dt_s;
+
+float gyro_offsets[3] = {0,0,0}; // Initialized at startup calibration
 
 // Precomputed Calibration Values | Must set manually
 float accelerometer_offsets[3] = {0.020748f, -0.003307f, 0.024786f};
 float accelerometer_scaling_factor[3] = {1.005026f, 1.010497f, 0.996722f};
-
 float bias_correction_vector[3] = {7.71, -28.26, 29.60};
 float soft_correction_matrix[3][3] = {
 		{0.990f, -0.002f, 0.007f},
@@ -102,8 +107,6 @@ float soft_correction_matrix[3][3] = {
 		{0.007f, -0.026f, 1.039f}
 };
 
-int stat = 0;
-int stat_count = 0;
 
 /* USER CODE END PV */
 
@@ -118,10 +121,12 @@ static void MX_SPI2_Init(void);
 static void MX_I2C2_Init(void);
 /* USER CODE BEGIN PFP */
 
+void trigger_software_reset();
 void Telemetry_Send();
 void magLogDataTimestamp();
 void imuLogDataTimestamp();
 void oneTimeCalibration();
+void button_gating_debounced(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin, int active_high);
 void I2C_Recover(I2C_HandleTypeDef * hi2c, GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin);
 void I2C_Bus_Clear(GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_port, uint16_t sda_pin);
 /* USER CODE END PFP */
@@ -168,23 +173,31 @@ int main(void)
   MX_I2C2_Init();
   /* USER CODE BEGIN 2 */
 
+  HAL_NVIC_DisableIRQ(EXTI9_5_IRQn); // Disable DRDY interrupts
+
   printf("------------------------\n");
   printf("INITIALIZING SENSORS\n");
 
-  imu_found = LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8, gyro_offsets, accelerometer_offsets, accelerometer_scaling_factor); // ATTENTION: Look into interrupt masking and settling time
-  if (imu_found){
+  while (!imu_found){
+	imu_found = LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8, gyro_offsets, accelerometer_offsets, accelerometer_scaling_factor); // ATTENTION: Look into interrupt masking and settling time
+	if (imu_found){
 	  printf("LSM6DSO FOUND\n");
-  }
-  else{
-	  printf("ERROR: LSM6DSO NOT FOUND\n");
+	}
+	else{
+	  printf("ERROR: LSM6DSO NOT FOUND\nAWAITING INPUT TO RETRY\n");
+	  button_gating_debounced(GPIOC, GPIO_PIN_13, 0);
+	}
   }
 
-  magnetometer_found = BMM150_init(&bmm150, &hi2c2, soft_correction_matrix, bias_correction_vector);
-  if (magnetometer_found){
+  while (!magnetometer_found){
+	magnetometer_found = BMM150_init(&bmm150, &hi2c2, soft_correction_matrix, bias_correction_vector);
+	if (magnetometer_found){
 	  printf("BMM150 FOUND\n");
-  }
-  else{
-	  printf("ERROR: BMM150 NOT FOUND\n");
+	}
+	else{
+	  printf("ERROR: BMM150 NOT FOUND\nAWAITING INPUT TO RETRY\n");
+	  button_gating_debounced(GPIOC, GPIO_PIN_13, 0);
+	}
   }
 
   printf("COMPLETED SENSOR INITIALIZATION\n");
@@ -192,18 +205,19 @@ int main(void)
 
   if(!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){
 	  oneTimeCalibration();
-	  return 0;
+	  printf("AWAITING INPUT TO RESET\n");
+	  button_gating_debounced(GPIOC, GPIO_PIN_13, 0);
+	  trigger_software_reset();
   }
 
-  if (imu_found){
-	  printf("STARTING GYROSCOPE CALIBRATION | DO NOT MOVE\n");
-	  HAL_Delay(2000); // Wait for hand to clear device
-	  if(LSM6DSO_Measure_Gyroscope_Bias(&lsm6dso, 500, lsm6dso.gyro_bias)){
-		  printf("GYROSCOPE CALIBRATION FAILED\n");
-	  }
-	  else{
-		  printf("COMPLETED GYROSCOPE CALIBRATION\n");
-	  }
+
+  printf("STARTING GYROSCOPE CALIBRATION | DO NOT MOVE\n");
+  HAL_Delay(2000); // Wait for hand to clear device
+  if(LSM6DSO_Measure_Gyroscope_Bias(&lsm6dso, 500, lsm6dso.gyro_bias)){
+	  printf("GYROSCOPE CALIBRATION FAILED\n");
+  }
+  else{
+	  printf("COMPLETED GYROSCOPE CALIBRATION\n");
   }
 
   HAL_TIM_Base_Start_IT(&htim6);
@@ -211,8 +225,14 @@ int main(void)
 
   Mahony_Filter_init(&mahony_filter, 0.5, 0.001, 5.0, 0.25, 0.001, 5.0);
 
-  magLogDataTimestamp(); // Log initialization timestamp value
-  imuLogDataTimestamp();
+  // Log initialization timestamp
+  mag_old_time_us = TIM2->CNT;
+  imu_old_time_us = TIM2->CNT;
+
+  // Force first read to clear mag DRDY flag
+  mag_data_ready_flag = 1;
+
+  HAL_NVIC_EnableIRQ(EXTI9_5_IRQn); // Enable DRDY interrupts
 
   /* USER CODE END 2 */
 
@@ -223,19 +243,22 @@ int main(void)
 	  // Consider double buffering for cases where ODR lags and new data arrives while previous is being processed.
 	  if (imu_data_ready_flag){
 		  imu_data_ready_flag = 0;
-		  LSM6DSO_SPI_DMA_Output_Read(&lsm6dso);
+		  HAL_StatusTypeDef status = LSM6DSO_SPI_DMA_Output_Read(&lsm6dso);
+		  if(status != HAL_OK){ 									// If DMA begin fails, reset DRDY flag to retry
+			  imu_data_ready_flag = 1;
+		  }
 	  }
 
 	  if (imu_update_go_flag){
 		  imu_update_go_flag = 0;
 		  LSM6DSO_Process_Raw_Data(&lsm6dso);
-		  mahony_update_imu(&mahony_filter, lsm6dso.gyroscope_measurement, lsm6dso.acceleration_measurement, imu_new_time_us-imu_old_time_us);
+		  mahony_update_imu(&mahony_filter, lsm6dso.gyroscope_measurement, lsm6dso.acceleration_measurement, imu_dt_s);
 	  }
 
 	  if (mag_data_ready_flag){
 		  mag_data_ready_flag = 0;
-		  HAL_StatusTypeDef status = BMM150_DMA_I2C_READ(&bmm150); // Also required for clearing BMM150 DRDY register bit
-		  if(status != HAL_OK && status != HAL_BUSY){ // On read error, reset flag to retry read + drdy clear
+		  HAL_StatusTypeDef status = BMM150_DMA_I2C_READ(&bmm150); 	// Also required for clearing BMM150 DRDY register bit
+		  if(status != HAL_OK){ 									// If DMA begin fails, reset DRDY flag to retry
 			  mag_data_ready_flag = 1;
 		  }
 	  }
@@ -244,7 +267,7 @@ int main(void)
 		  mag_update_go_flag = 0;
 		  BMM150_Process_Data(&bmm150);
 		  float mag[3] = {bmm150.measurement[0], -1.0f * bmm150.measurement[1], -1.0f * bmm150.measurement[2]}; // Sensor frame realignment
-		  mahony_update_magnetometer(&mahony_filter, mag, mag_new_time_us-mag_old_time_us);
+		  mahony_update_magnetometer(&mahony_filter, mag, mag_dt_s);
 	  }
 
 	  if (telemetry_send_flag) {
@@ -612,6 +635,8 @@ void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
     if (hi2c->Instance == I2C2)
     {
     	mag_update_go_flag = 1;
+    	mag_dt_s = (mag_new_time_us - mag_old_time_us) * 1e-6f; // Calculate dt between two successful measurements and convert to seconds
+    	mag_old_time_us = mag_new_time_us;
     }
 }
 
@@ -620,6 +645,8 @@ void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi){
 	if (hspi->Instance == SPI2){
 		LSM6DSO_CS_Set_Idle(&lsm6dso);
 		imu_update_go_flag = 1;
+		imu_dt_s = (imu_new_time_us - imu_old_time_us) * 1e-6f; // Calculate dt between two successful measurements and convert to seconds
+		imu_old_time_us = imu_new_time_us;
 	}
 }
 
@@ -634,6 +661,27 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim){
 	}
 }
 
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart){
+	// Telemetry transfer failed
+	if(huart->Instance == USART2){
+		telemetry_busy = 0;
+	}
+}
+
+void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi){
+	if (hspi->Instance == SPI2){
+		LSM6DSO_CS_Set_Idle(&lsm6dso);
+		imu_read_errors++;
+	}
+}
+
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c){
+	if (hi2c->Instance == I2C2){
+		mag_read_errors++;
+		mag_data_ready_flag = 1; // Force read to clear DRDY flag
+	}
+}
+
 void Telemetry_Send(){
 
 	if (telemetry_busy){
@@ -643,12 +691,10 @@ void Telemetry_Send(){
 	telemetry_busy = 1;
 
 	float telemetry_snapshot[13];
-	__disable_irq();
 	memcpy(telemetry_snapshot, bmm150.measurement, 3 * sizeof(float));
 	memcpy(telemetry_snapshot + 3, lsm6dso.gyroscope_measurement, 3 * sizeof(float));
 	memcpy(telemetry_snapshot + 6, lsm6dso.acceleration_measurement, 3 * sizeof(float));
 	memcpy(telemetry_snapshot + 9, mahony_filter.orientation, 4 * sizeof(float));
-	__enable_irq();
 
 //	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%" PRIu32 ", %" PRIu32 " | %.2f, %.2f, %.2f | %.2f, %.2f, %.2f | %.2f, %.2f, %.2f | %f, %f, %f, %f\r\n",
 //			mag_new_time_us-mag_old_time_us, imu_new_time_us-imu_old_time_us, telemetry_snapshot[0], telemetry_snapshot[1], telemetry_snapshot[2], telemetry_snapshot[3], telemetry_snapshot[4], telemetry_snapshot[5],
@@ -678,12 +724,10 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart){
 }
 
 void magLogDataTimestamp(){
-	mag_old_time_us = mag_new_time_us;
 	mag_new_time_us = TIM2->CNT;
 }
 
 void imuLogDataTimestamp(){
-	imu_old_time_us = imu_new_time_us;
 	imu_new_time_us = TIM2->CNT;
 }
 
@@ -764,7 +808,7 @@ void oneTimeCalibration(){
 				}
 
 			}
-			HAL_Delay(50);
+			HAL_Delay(100);
 		}
 	}
 
@@ -836,6 +880,12 @@ void I2C_Bus_Clear(GPIO_TypeDef* scl_port, uint16_t scl_pin, GPIO_TypeDef* sda_p
 	HAL_Delay(1);
 	HAL_GPIO_WritePin(sda_port, sda_pin, GPIO_PIN_SET);
 	HAL_Delay(1);
+}
+
+void trigger_software_reset(){
+	__disable_irq();
+	NVIC_SystemReset();
+	while(1){}
 }
 
 /* USER CODE END 4 */

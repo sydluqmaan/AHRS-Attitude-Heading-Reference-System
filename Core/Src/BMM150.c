@@ -211,9 +211,9 @@ HAL_StatusTypeDef BMM150_Calibration_Measurement_Readout(BMM150 * sensor, float 
 	status = HAL_I2C_Mem_Read(sensor->hi2c, BMM150_ADDR, 0x42, I2C_MEMADD_SIZE_8BIT, rx_buffer, 8, 100);
 
 	if (status == HAL_OK){ // Check for i2c read failure
-		if (!(rx_buffer[6] & 0x01)){ // Check for stale data (Not necessary for I2C recovery)
-			return HAL_BUSY;
-		}
+//		if (!(rx_buffer[6] & 0x01)){ // Check for stale data (Not necessary for I2C recovery)
+//			return HAL_BUSY;
+//		}
 		int16_t raw_x = ((int16_t)((rx_buffer[1] << 8) | rx_buffer[0])) >> 3;
 		int16_t raw_y = ((int16_t)((rx_buffer[3] << 8) | rx_buffer[2])) >> 3;
 		int16_t raw_z = ((int16_t)((rx_buffer[5] << 8) | rx_buffer[4])) >> 1;

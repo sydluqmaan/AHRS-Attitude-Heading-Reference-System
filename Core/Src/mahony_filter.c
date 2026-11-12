@@ -51,13 +51,14 @@ void Mahony_Filter_init(Mahony_Filter * filter, float kp_accel, float ki_accel, 
 	filter->e_int_mag[2] = 0.0f;
 }
 
-void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleration, float dt){
+void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleration, float dt_s){
+
+	if (dt_s <= 0){
+			return;
+	}
 
 	float gyro_measurement[3] = {gyro[0], gyro[1], gyro[2]};
 	float acceleration_measurement[3] = {acceleration[0], acceleration[1], acceleration[2]};
-
-	// Calculate dt
-	float dt_seconds = dt * 1e-6f;
 
 	// Normalize acceleration measurement
 	float acceleration_magnitude = sqrtf(acceleration_measurement[0] * acceleration_measurement[0] + acceleration_measurement[1] * acceleration_measurement[1] + acceleration_measurement[2] * acceleration_measurement[2]);
@@ -81,9 +82,9 @@ void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleratio
 		error_accel[2] = (acceleration_measurement[0] * gravity_vector[1]) - (acceleration_measurement[1] * gravity_vector[0]);
 
 		// Error integration
-		filter->e_int_accel[0] += error_accel[0] * dt_seconds;
-		filter->e_int_accel[1] += error_accel[1] * dt_seconds;
-		filter->e_int_accel[2] += error_accel[2] * dt_seconds;
+		filter->e_int_accel[0] += error_accel[0] * dt_s;
+		filter->e_int_accel[1] += error_accel[1] * dt_s;
+		filter->e_int_accel[2] += error_accel[2] * dt_s;
 
 		for (int x = 0; x < 3; x++){
 			if (filter->e_int_accel[x] > filter->e_int_limit_accel){
@@ -113,10 +114,10 @@ void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleratio
 	rate_of_change[3] = ((filter->orientation[0]*gyro_measurement[2]) + (filter->orientation[1]*gyro_measurement[1]) - (filter->orientation[2]*gyro_measurement[0])) * 0.5f;
 
 	// Update orientation estimate
-	filter->orientation[0] += rate_of_change[0] * dt_seconds;
-	filter->orientation[1] += rate_of_change[1] * dt_seconds;
-	filter->orientation[2] += rate_of_change[2] * dt_seconds;
-	filter->orientation[3] += rate_of_change[3] * dt_seconds;
+	filter->orientation[0] += rate_of_change[0] * dt_s;
+	filter->orientation[1] += rate_of_change[1] * dt_s;
+	filter->orientation[2] += rate_of_change[2] * dt_s;
+	filter->orientation[3] += rate_of_change[3] * dt_s;
 
 	// Normalize quaternion
 	float orientation_magnitude = sqrtf(filter->orientation[0]*filter->orientation[0] + filter->orientation[1]*filter->orientation[1] +
@@ -133,7 +134,11 @@ void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleratio
 
 }
 
-void mahony_update_magnetometer(Mahony_Filter * filter, float * magnetometer, float dt){
+void mahony_update_magnetometer(Mahony_Filter * filter, float * magnetometer, float dt_s){
+
+	if (dt_s <= 0){
+		return;
+	}
 
 	// Normalize magnetometer measurement
 	float mag_magnitude = sqrtf(magnetometer[0] * magnetometer[0] + magnetometer[1] * magnetometer[1] + magnetometer[2] * magnetometer[2]);
@@ -178,13 +183,10 @@ void mahony_update_magnetometer(Mahony_Filter * filter, float * magnetometer, fl
 	filter->e_mag[1] = (mag_measurement_normalized[3] * mag_reference_vector_if[0]) - (mag_measurement_normalized[1] * mag_reference_vector_if[2]);
 	filter->e_mag[2] = (mag_measurement_normalized[1] * mag_reference_vector_if[1]) - (mag_measurement_normalized[2] * mag_reference_vector_if[0]);
 
-	// Calculate dt
-	float dt_seconds = dt * 1e-6f;
-
 	// Error integration
-	filter->e_int_mag[0] += filter->e_mag[0] * dt_seconds;
-	filter->e_int_mag[1] += filter->e_mag[1] * dt_seconds;
-	filter->e_int_mag[2] += filter->e_mag[2] * dt_seconds;
+	filter->e_int_mag[0] += filter->e_mag[0] * dt_s;
+	filter->e_int_mag[1] += filter->e_mag[1] * dt_s;
+	filter->e_int_mag[2] += filter->e_mag[2] * dt_s;
 
 	for (int x = 0; x < 3; x++){
 		if (filter->e_int_mag[x] > filter->e_int_limit_mag){

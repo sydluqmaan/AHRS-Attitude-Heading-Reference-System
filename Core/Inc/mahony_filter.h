@@ -21,7 +21,7 @@ typedef struct{
 } Mahony_Filter;
 
 void Mahony_Filter_init(Mahony_Filter * filter, float kp_accel, float ki_accel, float e_int_limit_accel, float kp_mag, float ki_mag, float e_int_limit_mag);
-void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleration, float dt);
-void mahony_update_magnetometer(Mahony_Filter * filter, float * magnetometer, float dt);
+void mahony_update_imu(Mahony_Filter * filter, float * gyro, float * acceleration, float dt_s);
+void mahony_update_magnetometer(Mahony_Filter * filter, float * magnetometer, float dt_s);
 
 #endif
