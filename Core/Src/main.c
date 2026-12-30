@@ -179,7 +179,7 @@ int main(void)
   printf("INITIALIZING SENSORS\n");
 
   while (!imu_found){
-	imu_found = LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8, gyro_offsets, accelerometer_offsets, accelerometer_scaling_factor); // ATTENTION: Look into interrupt masking and settling time
+	imu_found = LSM6DSO_init(&lsm6dso, &hspi2, GPIOA, GPIO_PIN_8, gyro_offsets, accelerometer_offsets, accelerometer_scaling_factor); // ATTENTION: Look into settling time
 	if (imu_found){
 	  printf("LSM6DSO FOUND\n");
 	}
@@ -701,7 +701,7 @@ void Telemetry_Send(){
 //			telemetry_snapshot[6], telemetry_snapshot[7], telemetry_snapshot[8],
 //			telemetry_snapshot[9], telemetry_snapshot[10], telemetry_snapshot[11], telemetry_snapshot[12]);
 
-	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "Quaternion: %f, %f, %f, %f\r\n", telemetry_snapshot[9], telemetry_snapshot[10], telemetry_snapshot[11], telemetry_snapshot[12]);
+	int transmission_length = snprintf(telemetry_buffer, sizeof(telemetry_buffer), "%f,%f,%f,%f\r\n", telemetry_snapshot[9], telemetry_snapshot[10], telemetry_snapshot[11], telemetry_snapshot[12]);
 
 	if (transmission_length < 0) transmission_length = 0;
 	else if (transmission_length >= (int)sizeof(telemetry_buffer))
@@ -732,11 +732,11 @@ void imuLogDataTimestamp(){
 }
 
 void button_gating_debounced(GPIO_TypeDef* GPIOx, uint16_t GPIO_Pin, int active_high){
-	while(!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){};		// Wait for release
+	while(!HAL_GPIO_ReadPin(GPIOx, GPIO_Pin)){};		// Wait for release
 	HAL_Delay(300); 									// Debounce
-	while(HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){}; 		// Wait for press
+	while(HAL_GPIO_ReadPin(GPIOx, GPIO_Pin)){}; 		// Wait for press
 	HAL_Delay(300); 									// Debounce
-	while(!HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13)){}; 	// Wait for release
+	while(!HAL_GPIO_ReadPin(GPIOx, GPIO_Pin)){}; 		// Wait for release
 	HAL_Delay(300); 									// Debounce
 }
 
